@@ -1,244 +1,238 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AI Camera: Face Detection</title>
-    <!-- Load Tailwind CSS for modern styling -->
-    <script src="https://cdn.tailwindcss.com"></script>
-    <style>
-        /* Custom styles for the video and canvas container */
-        .video-container {
-            position: relative;
-            max-width: 95vw;
-            width: 100%;
-            margin: 0 auto;
-            border-radius: 1rem;
-            overflow: hidden;
-            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04);
-        }
-        video, canvas {
-            display: block;
-            width: 100%;
-            height: auto;
-            object-fit: cover;
-        }
-        canvas {
-            position: absolute;
-            top: 0;
-            left: 0;
-            z-index: 10;
-        }
-        /* Ensure the body uses Inter font */
-        body {
-            font-family: 'Inter', sans-serif;
-            background-color: #f3f4f6;
-        }
-    </style>
-    
-    <!-- CRITICAL: Load TensorFlow.js first -->
-    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.14.0/dist/tf.min.js"></script>
-    <!-- CRITICAL: Load face-api.js next -->
-    <script src="https://cdn.jsdelivr.net/npm/face-api.js@1.3.1/dist/face-api.min.js"></script>
+import React, { useEffect, useRef, useState, useCallback } from 'react';
+// Firebase Imports (Assumed available globally in this React environment)
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken } from 'firebase/auth';
+import { getFirestore, setLogLevel } from 'firebase/firestore';
 
-    <!-- Firebase Imports (Mandatory for PWA) -->
-    <script type="module">
-        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-        import { getFirestore, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+// NOTE: We rely on faceapi and tf being globally available via script tags 
+// loaded in the containing HTML for this single-file environment.
 
-        // Global variables provided by the environment
-        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
-        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
-        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+// Global Firebase setup variables (MUST be defined outside the component for single-file structure)
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
 
-        let db, auth;
+// The CORS-friendly URL for the model weights
+// This is the most reliable CDN path that should have proper CORS headers.
+const CDN_MODEL_URL = 'https://cdn.jsdelivr.net/gh/justadudewhohacks/face-api.js-models@master';
 
-        // Function to initialize Firebase and authenticate
-        async function initializeFirebase() {
+const App = () => {
+    const videoRef = useRef(null);
+    const canvasRef = useRef(null);
+    const [status, setStatus] = useState("Initializing application...");
+    const [isModelsLoaded, setIsModelsLoaded] = useState(false);
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+
+    // --- 1. Firebase Initialization and Authentication ---
+    useEffect(() => {
+        const initFirebase = async () => {
             try {
                 if (Object.keys(firebaseConfig).length === 0) {
-                    console.error("Firebase config is missing. Firestore functionality will be disabled.");
+                    console.error("Firebase config is missing.");
                     return;
                 }
 
                 const app = initializeApp(firebaseConfig);
-                db = getFirestore(app);
-                auth = getAuth(app);
-                setLogLevel('Debug');
+                const firestoreDb = getFirestore(app);
+                const firestoreAuth = getAuth(app);
+                setLogLevel('Debug'); // Enable debug logging for Firebase
 
                 if (initialAuthToken) {
-                    await signInWithCustomToken(auth, initialAuthToken);
-                    console.log("Authenticated with custom token.");
+                    await signInWithCustomToken(firestoreAuth, initialAuthToken);
                 } else {
-                    await signInAnonymously(auth);
-                    console.log("Signed in anonymously.");
+                    await signInAnonymously(firestoreAuth);
                 }
 
-                // Make db and auth accessible globally for future use if needed
-                window.db = db;
-                window.auth = auth;
-                window.userId = auth.currentUser?.uid || 'anonymous';
-                console.log(`Current User ID: ${window.userId}`);
+                setDb(firestoreDb);
+                setAuth(firestoreAuth);
+                setUserId(firestoreAuth.currentUser?.uid || 'anonymous');
+                console.log(`Current User ID: ${firestoreAuth.currentUser?.uid || 'anonymous'}`);
 
             } catch (error) {
                 console.error("Firebase initialization failed:", error);
             }
-        }
+        };
 
-        window.addEventListener('load', initializeFirebase);
-    </script>
+        initFirebase();
+    }, []);
 
-</head>
-<body class="min-h-screen p-4 flex flex-col items-center justify-center">
+    // --- 2. Model Loading (Runs after Firebase init is attempted) ---
+    useEffect(() => {
+        // Ensure faceapi is available globally and Firebase auth setup has been attempted
+        if (typeof window.faceapi === 'undefined' || !auth) return;
 
-    <div class="max-w-xl w-full flex flex-col items-center space-y-4">
-        <h1 class="text-3xl font-extrabold text-gray-800 text-center">
-            AI Vision <span class="text-indigo-600">(Face Detection)</span>
-        </h1>
-        <p class="text-center text-sm text-gray-600">
-            Loading models... Please allow camera access.
-        </p>
-
-        <!-- Video and Canvas Container -->
-        <div class="video-container aspect-video md:aspect-square">
-            <video id="videoElement" autoplay muted playsinline></video>
-            <!-- Canvas will draw the detection results on top of the video -->
-            <canvas id="overlayCanvas"></canvas>
-        </div>
-
-        <div id="statusMessage" class="mt-4 p-3 w-full text-center bg-white shadow rounded-lg text-sm text-gray-700">
-            Waiting for page to load...
-        </div>
-
-    </div>
-
-    <script>
-        const video = document.getElementById('videoElement');
-        const canvas = document.getElementById('overlayCanvas');
-        const statusMessage = document.getElementById('statusMessage');
-        let displaySize = { width: 0, height: 0 };
-        const detectionInterval = 100; // Run detection every 100ms
-
-        // CRITICAL FIX: Use the stable jsDelivr path for model weights
-        const CDN_MODEL_URL = 'https://cdn.jsdelivr.net/npm/face-api.js@1.3.1/model'; 
-
-        async function loadModels() {
-            // Check if the faceapi object exists after the script loaded
-            if (typeof faceapi === 'undefined') {
-                const errorMsg = 'CRITICAL ERROR: face-api.js library failed to load. Check console for network blockages.';
-                statusMessage.textContent = errorMsg;
-                console.error(errorMsg);
-                return;
-            }
-
+        const loadModels = async () => {
             try {
-                statusMessage.textContent = 'Loading AI models (2-3 seconds)...';
-                // Load the required models using the more robust CDN path
-                await faceapi.nets.tinyFaceDetector.loadFromUri(CDN_MODEL_URL);
-                await faceapi.nets.faceLandmark68Net.loadFromUri(CDN_MODEL_URL);
+                setStatus('Loading AI models (2-5 seconds)...');
                 
-                statusMessage.textContent = 'Models loaded successfully! Starting camera...';
-                startCamera();
+                // CRITICAL: Load the required models using the robust CDN path
+                await Promise.all([
+                    faceapi.nets.tinyFaceDetector.loadFromUri(CDN_MODEL_URL),
+                    faceapi.nets.faceLandmark68Net.loadFromUri(CDN_MODEL_URL),
+                ]);
+
+                setStatus('Models loaded successfully! Starting camera...');
+                setIsModelsLoaded(true);
+
             } catch (error) {
-                statusMessage.textContent = `Error loading models from CDN. Status: ${error.message}`;
+                setStatus(`CRITICAL ERROR: Failed to load AI models from CDN. Check console for CORS/CSP errors. Error: ${error.message}`);
                 console.error("Model Loading Error:", error);
             }
+        };
+
+        loadModels();
+    }, [auth]); // Depend on auth to ensure Firebase is ready
+
+    // --- 3. Camera Startup ---
+    // Wrapped in useCallback to ensure stability in the useEffect dependency array
+    const startCamera = useCallback(() => {
+        setStatus("Waiting for camera permission...");
+        navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } })
+            .then(stream => {
+                const videoEl = videoRef.current;
+                if (videoEl) {
+                    videoEl.srcObject = stream;
+                    videoEl.onloadedmetadata = () => {
+                        videoEl.play();
+                        setStatus("Camera is active. Starting detection...");
+                    };
+                }
+            })
+            .catch(err => {
+                // This catch handles denied permission or general camera hardware failure
+                setStatus(`Camera Access Denied or Failed. Error: ${err.name}. The prompt may have been blocked by the browser. Ensure the hosting page allows camera access in its iframe settings.`);
+                console.error("Camera Error:", err);
+            });
+    }, []);
+
+    // Only start the camera if models are loaded
+    useEffect(() => {
+        if (isModelsLoaded) {
+            startCamera();
         }
+    }, [isModelsLoaded, startCamera]);
 
-        // --- Camera Setup ---
 
-        function startCamera() {
-            // Request video stream from the user's camera (preferring the front camera on mobile)
-            navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } })
-                .then(stream => {
-                    video.srcObject = stream;
-                    video.addEventListener('loadedmetadata', () => {
-                        // Once metadata is loaded, set up canvas and start detection
-                        video.play();
-                        setupCanvas();
-                        startDetectionLoop();
-                    });
-                })
-                .catch(err => {
-                    // Display a friendly message if the camera is denied or fails
-                    statusMessage.textContent = `Camera access denied or failed: ${err.name} - ${err.message}. Please check browser permissions.`;
-                    console.error("Camera Error:", err);
-                });
-        }
+    // --- 4. Real-Time Detection Loop ---
+    useEffect(() => {
+        if (!isModelsLoaded || !videoRef.current || !canvasRef.current) return;
 
-        // --- Canvas and Sizing ---
+        const videoEl = videoRef.current;
+        const canvasEl = canvasRef.current;
+        const ctx = canvasEl.getContext('2d');
+        const detectionOptions = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
+        let animationFrameId;
 
-        function setupCanvas() {
-            // Wait for video to be ready to get its intrinsic size
-            if (video.readyState < 2) {
+        const detectFaces = async () => {
+            // Wait for video to be ready and playing
+            if (videoEl.paused || videoEl.ended || !videoEl.videoWidth) {
+                animationFrameId = requestAnimationFrame(detectFaces);
                 return;
             }
-
-            // Set the display size based on the video element's actual dimensions
-            displaySize = {
-                width: video.clientWidth,
-                height: video.clientHeight
-            };
-
-            // Set the canvas dimensions to match the video element's dimensions
-            faceapi.matchDimensions(canvas, displaySize);
-        }
-
-        // --- Detection Loop ---
-
-        async function startDetectionLoop() {
-            setupCanvas();
-
-            // Use the TinyFaceDetector options for fast, lightweight detection
-            const detectionOptions = new faceapi.TinyFaceDetectorOptions({
-                inputSize: 224, // Smaller input for faster performance on mobile
-                scoreThreshold: 0.5
-            });
-
-            // Set up the interval for continuous detection
-            setInterval(async () => {
-                // Detect faces and compute face landmarks
-                // We request the landmarks to ensure the face is properly aligned and tracked
+            
+            // Set dimensions once video metadata is loaded
+            const displaySize = { width: videoEl.videoWidth, height: videoEl.videoHeight };
+            faceapi.matchDimensions(canvasEl, displaySize); // Match canvas to video size
+            const resizedDetections = [];
+            
+            try {
+                // Detect faces and landmarks
                 const detections = await faceapi.detectAllFaces(
-                    video,
+                    videoEl,
                     detectionOptions
                 ).withFaceLandmarks();
 
-                // If the video element size has changed, update the canvas
-                if (video.clientWidth !== displaySize.width || video.clientHeight !== displaySize.height) {
-                    setupCanvas();
-                }
+                // Resize results for the display canvas
+                resizedDetections.push(...faceapi.resizeResults(detections, displaySize));
+            } catch(e) {
+                console.error("Detection failure:", e);
+                // Continue to request the next frame even on error
+            }
 
-                // Resize detections to the display size for drawing
-                const resizedDetections = faceapi.resizeResults(detections, displaySize);
+            // Draw results
+            ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
+            
+            if (resizedDetections.length > 0) {
+                setStatus(`Detected ${resizedDetections.length} face(s). Tracking...`);
+                faceapi.draw.drawDetections(canvasEl, resizedDetections, { color: '#4F46E5', lineWidth: 2 });
+                faceapi.draw.drawFaceLandmarks(canvasEl, resizedDetections, { color: '#EC4899' });
+            } else if (isModelsLoaded) {
+                 // Only update status if models are loaded (prevents flicker on initialization)
+                 setStatus('Scanning... No faces detected.');
+            }
 
-                // Clear the canvas from previous frames
-                canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+            animationFrameId = requestAnimationFrame(detectFaces);
+        };
 
-                if (resizedDetections.length > 0) {
-                    statusMessage.textContent = `Detected ${resizedDetections.length} face(s). Real-time tracking active.`;
+        // Start the detection loop when the video starts playing
+        videoEl.addEventListener('play', detectFaces);
 
-                    // Draw the detection bounding box
-                    faceapi.draw.drawDetections(canvas, resizedDetections, { color: '#4F46E5', lineWidth: 2 });
+        // Cleanup function for when the component unmounts
+        return () => {
+            // Stop the stream and cleanup animation frame
+            if (videoEl.srcObject) {
+                videoEl.srcObject.getTracks().forEach(track => track.stop());
+            }
+            cancelAnimationFrame(animationFrameId);
+            videoEl.removeEventListener('play', detectFaces);
+        };
 
-                    // Draw the face landmarks
-                    faceapi.draw.drawFaceLandmarks(canvas, resizedDetections, { color: '#EC4899' });
+    }, [isModelsLoaded]);
 
-                } else {
-                    statusMessage.textContent = 'Scanning... No faces detected.';
-                }
 
-            }, detectionInterval);
-        }
+    return (
+        <div className="min-h-screen p-4 flex flex-col items-center justify-start bg-gray-50 font-sans">
+            <div className="max-w-xl w-full flex flex-col items-center space-y-4 pt-8">
+                <h1 className="text-3xl font-extrabold text-gray-800 text-center">
+                    AI Vision <span className="text-indigo-600">(React)</span>
+                </h1>
+                <p className="text-xs text-gray-500 font-mono p-2 bg-gray-100 rounded-md shadow-inner w-full text-center">
+                    User: {userId ? <span className="text-green-600 font-bold">{userId}</span> : "Loading..."}
+                </p>
 
-        // Wait for the window to fully load (including all external scripts) before starting
-        window.addEventListener('load', loadModels);
+                {/* Video and Canvas Container */}
+                <div className="video-container relative w-full rounded-xl shadow-2xl overflow-hidden bg-gray-800" style={{ maxWidth: 'min(100%, 500px)', aspectRatio: '4/3' }}>
+                    
+                    {/* Video element */}
+                    <video ref={videoRef} autoPlay muted playsInline 
+                        className="w-full h-full object-cover"
+                        style={{ transform: 'scaleX(-1)' }} // Mirror the video for user comfort
+                    ></video>
+                    
+                    {/* Canvas overlay */}
+                    <canvas ref={canvasRef} 
+                        className="absolute top-0 left-0 w-full h-full"
+                        style={{ transform: 'scaleX(-1)' }} // Mirror the canvas to match the video
+                    ></canvas>
+                    
+                    {/* Loading Indicator */}
+                    {!isModelsLoaded && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-gray-900 bg-opacity-70 text-white p-4">
+                            <svg className="animate-spin -ml-1 mr-3 h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                            </svg>
+                            <span className="font-semibold">{status}</span>
+                        </div>
+                    )}
+                </div>
 
-        // Handle resize events to keep the canvas aligned with the video
-        window.addEventListener('resize', setupCanvas);
+                {/* Status Bar */}
+                <div className={`mt-4 p-4 w-full text-center rounded-lg shadow-md transition-all duration-300
+                    ${status.includes('ERROR') ? 'bg-red-200 text-red-800 font-bold' : 'bg-indigo-100 text-gray-700'}`}>
+                    {status}
+                </div>
 
-    </script>
+                <p className="text-xs text-gray-500 text-center pt-2">
+                    *The detection will start immediately after the models load and the camera permission is granted.
+                </p>
 
-</body>
-</html>
+            </div>
+        </div>
+    );
+};
+
+export default App;
+
